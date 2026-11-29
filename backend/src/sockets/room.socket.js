@@ -315,13 +315,16 @@ function ensureResyncTimer(io) {
   setInterval(cleanupStaleRooms, CLEANUP_INTERVAL_MS);
 }
 
+// Returns the saved row, or null if the database rejected it. Callers must
+// check the result: broadcasting an unsaved message makes it vanish on refresh.
 async function saveMessage(roomCode, userName, clientId, text) {
   try {
-    await prisma.chatMessage.create({
+    return await prisma.chatMessage.create({
       data: { roomCode, userName, clientId, text },
     });
   } catch (err) {
-    console.error("[chat] Failed to persist message:", err.message);
+    console.error("[chat] Failed to persist message:", err);
+    return null;
   }
 }
 
@@ -361,10 +364,23 @@ async function loadOlderHistory(roomCode, beforeId, limit = HISTORY_PAGE_SIZE) {
       return { items: [], hasMore: false, nextCursor: null };
     }
 
+    // cuids aren't strictly time-ordered, so page on createdAt and only use
+    // the id to break ties between messages saved in the same millisecond.
+    const pivot = await prisma.chatMessage.findUnique({
+      where: { id: beforeId },
+      select: { createdAt: true, roomCode: true },
+    });
+    if (!pivot || pivot.roomCode !== roomCode) {
+      return { items: [], hasMore: false, nextCursor: null };
+    }
+
     const rowsDesc = await prisma.chatMessage.findMany({
       where: {
         roomCode,
-        id: { lt: beforeId },
+        OR: [
+          { createdAt: { lt: pivot.createdAt } },
+          { createdAt: pivot.createdAt, id: { lt: beforeId } },
+        ],
       },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       take: limit,
@@ -671,13 +687,21 @@ export function registerRoomSocket(io, socket) {
     recent.push(nowMs);
     socket.data.chatTimes = recent;
 
-    await saveMessage(roomId, userName, clientId, trimmed);
+    const row = await saveMessage(roomId, userName, clientId, trimmed);
+    if (!row) {
+      socket.emit("room:notice", {
+        message: "Your message couldn't be saved. Please try again.",
+        time: Date.now(),
+      });
+      return;
+    }
 
     io.to(roomId).emit("chat:message", {
+      id: row.id,
       userName,
       senderId: publicIdOf(clientId),
       message: trimmed,
-      time: Date.now(),
+      time: row.createdAt.getTime(), // same timestamp the history will show
     });
   });
 
